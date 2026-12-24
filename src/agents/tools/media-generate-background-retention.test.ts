@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { afterEach, expect, it, vi } from "vitest";
+import { createSolidPngBuffer } from "../../../test/helpers/image-fixtures.js";
 import { setRuntimeConfigSnapshot } from "../../config/runtime-snapshot.js";
 import {
   deleteSessionEntryLifecycle,
@@ -13,10 +14,14 @@ import {
 import * as entryReader from "../../config/sessions/session-entry-read-runtime.js";
 import * as transcript from "../../config/sessions/transcript.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { projectChatDisplayMessages } from "../../gateway/chat-display-projection.core.js";
+import { resolveManagedImageOriginalPath } from "../../gateway/managed-image-attachments.custody.js";
+import { listManagedImageRecordEntries } from "../../gateway/managed-image-record-store.js";
 import { rotateAgentEventLifecycleGeneration } from "../../infra/agent-events.js";
 import * as sessionDelivery from "../../infra/session-delivery-queue-storage.js";
 import * as admission from "../../infra/sqlite-worker-operation-admission.js";
 import { sqliteWorkerOwnerProbe as probe } from "../../infra/sqlite-worker-owner-probe.test-support.js";
+import { saveMediaBuffer } from "../../media/store.js";
 import { observeMainThreadSql } from "../../test-utils/main-thread-sql-spies.test-support.js";
 import {
   type OpenClawTestState,
@@ -41,10 +46,14 @@ import {
   imageGenerationTaskLifecycle,
   runMediaGenerationTask,
 } from "./media-generate-background.js";
-import { buildMediaGenerateToolExecutionResult as buildResult } from "./media-generate-result-shared.js";
+import {
+  buildMediaGenerateToolExecutionResult as buildResult,
+  buildSavedMediaAttachment,
+} from "./media-generate-result-shared.js";
 
 const sessionKey = "agent:main:media";
 const sessionId = "original";
+const generatedPng = createSolidPngBuffer(24, 16, { r: 32, g: 120, b: 210 });
 const generated = { provider: "synthetic", model: "fixture", count: 1, wakeResult: "generated" };
 
 afterEach(() => {
@@ -52,6 +61,26 @@ afterEach(() => {
   vi.restoreAllMocks();
   resetGeneratedMediaTaskActivityForTests();
 });
+
+async function readRetainedMedia(
+  state: OpenClawTestState,
+  scope: Awaited<ReturnType<typeof requester>>["scope"],
+) {
+  const events = await loadTranscriptEvents({ ...scope, sessionId });
+  const messages = events.flatMap((event) =>
+    isRecord(event) && event.type === "message" && isRecord(event.message)
+      ? [{ ...event.message, __openclaw: { id: event.id } }]
+      : [],
+  );
+  const records = await listManagedImageRecordEntries({ stateDir: state.stateDir });
+  return {
+    messages: messages.map((message) => ({
+      id: message["__openclaw"].id,
+      content: projectChatDisplayMessages([message])[0]?.content,
+    })),
+    records: records.map(({ record }) => record),
+  };
+}
 
 async function configure(state: OpenClawTestState, config: OpenClawConfig) {
   await state.writeConfig(config);
@@ -162,7 +191,13 @@ it.each([
         }
       });
       probe.admission(admission, (request, grant, callback) => {
-        if (retaining && request.stage === "commit") {
+        const publication = isRecord(request.facts) ? request.facts.publication : undefined;
+        if (
+          retaining &&
+          request.stage === "commit" &&
+          isRecord(publication) &&
+          publication.kind === "session-entry-patch-committed"
+        ) {
           revokedAtCommit = true;
           rotateAgentEventLifecycleGeneration();
         }
@@ -197,7 +232,13 @@ it.each([
       creationSql?.restore();
     }
     assert(handle);
-    const mediaPath = state.statePath("media", "synthetic-lighthouse.png");
+    const { path: mediaPath } = await saveMediaBuffer(
+      generatedPng,
+      "image/png",
+      "tool-image-generation",
+      undefined,
+      "synthetic-lighthouse.png",
+    );
     const complete = scheduleCompletion({
       lifecycle,
       handle,
@@ -232,13 +273,34 @@ it.each([
     resetGeneratedMediaTaskActivityForTests();
     await cleanupSessionStateForTest({ stateDir: state.stateDir });
     const events = await loadTranscriptEvents({ ...scope, sessionId });
+    const retained = await readRetainedMedia(state, scope);
     if (requesterState === "current") {
+      const [record] = retained.records;
+      assert(record);
+      expect(retained.records).toHaveLength(1);
+      expect(record).toMatchObject({
+        sessionKey,
+        messageId: retained.messages[0]?.id,
+        retentionClass: "history",
+      });
+      expect(await fs.readFile(resolveManagedImageOriginalPath(record))).toEqual(generatedPng);
+      expect(retained.messages[0]?.content).toEqual([
+        { type: "text", text: expect.stringContaining("Generated media is ready") },
+        expect.objectContaining({
+          type: "image",
+          url: expect.stringContaining(`/${record.attachmentId}/full`),
+          width: 24,
+          height: 16,
+        }),
+      ]);
+      expect(JSON.stringify(retained.messages)).not.toContain(state.stateDir);
       const messages = events.filter((event) => isRecord(event) && event.type === "message");
       expect(messages).toHaveLength(1);
       expect(JSON.stringify(messages)).toContain(mediaPath);
       expect(JSON.stringify(messages)).toContain("delivery");
     } else {
       expect(events).toEqual([]);
+      expect(retained.records).toEqual([]);
       if (requesterState === "replaced") {
         expect(
           await loadTranscriptEvents({ ...scope, sessionId: "replacement-requester" }),
@@ -247,6 +309,55 @@ it.each([
     }
   });
 });
+
+it("retains only unsent files saved by the blocked generation", async () => {
+  await withOpenClawTestState({ prefix: "media-retention-source-" }, async (state) => {
+    const { scope } = await requester(state);
+    const save = (name: string, subdir: string) =>
+      saveMediaBuffer(generatedPng, "image/png", subdir, undefined, name);
+    const sent = await save("sent.png", "tool-image-generation");
+    const cover = await save("cover.png", "tool-image-generation");
+    const foreign = await save("foreign.png", "inbound");
+    await transcript.appendAssistantMessageToSessionTranscript({
+      ...scope,
+      text: "First image",
+      mediaUrls: [sent.path],
+      deliveryMirror: { kind: "message-tool-source-reply", final: true },
+    });
+    vi.spyOn(announceDelivery, "deliverSubagentAnnouncement").mockResolvedValue({
+      delivered: false,
+      path: "direct",
+    });
+    const lifecycle = createMediaGenerationTaskLifecycle("image");
+    const handle = await lifecycle.createTaskRun({
+      sessionKey,
+      requesterAgentId: "main",
+      prompt: "synthetic images",
+    });
+    assert(handle);
+    await scheduleCompletion({
+      lifecycle,
+      handle,
+      run: async () => ({
+        ...generated,
+        attachments: [
+          buildSavedMediaAttachment("image", sent),
+          buildSavedMediaAttachment("image", cover),
+          { type: "image" as const, url: foreign.path, mimeType: "image/png" },
+        ],
+        mediaUrls: [sent.path, cover.path, foreign.path],
+      }),
+    })();
+    const { messages, records } = await readRetainedMedia(state, scope);
+    expect(messages).toHaveLength(2);
+    expect(records.map((record) => record.alt)).toEqual(["cover.png"]);
+    expect(messages[1]?.content).toEqual([
+      { type: "text", text: expect.stringContaining("foreign") },
+      expect.objectContaining({ type: "image", alt: "cover.png" }),
+    ]);
+  });
+});
+
 it("preserves peer ownership through the durable transcript", async () => {
   await withOpenClawTestState({ prefix: "media-shared-main-" }, async (state) => {
     const runKey = "agent:main:main";
